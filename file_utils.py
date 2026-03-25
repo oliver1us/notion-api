@@ -1,6 +1,7 @@
 # file_utils.py
 import os
 import tempfile
+import shutil
 
 def save_to_temp_dir(file_storage):
     """
@@ -9,7 +10,19 @@ def save_to_temp_dir(file_storage):
     """
     temp_dir = tempfile.TemporaryDirectory()
     file_path = os.path.join(temp_dir.name, file_storage.filename)
-    file_storage.save(file_path)
+    # Support both Flask's FileStorage (has .save) and FastAPI's UploadFile
+    if hasattr(file_storage, "save"):
+        # Flask FileStorage
+        file_storage.save(file_path)
+    else:
+        # FastAPI UploadFile
+        # file_storage.file is a file-like object
+        with open(file_path, "wb") as out:
+            try:
+                file_storage.file.seek(0)
+            except Exception:
+                pass
+            shutil.copyfileobj(file_storage.file, out)
     return temp_dir, file_path
 
 

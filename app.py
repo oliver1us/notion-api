@@ -1,35 +1,40 @@
 # app.py
-from flask import Flask, request, jsonify
-from notion_client import attach_external_video
+from fastapi import FastAPI, UploadFile, File, Form, HTTPException
+from fastapi.responses import JSONResponse
+import logging
+from pydantic import BaseModel, HttpUrl
 
-from config import (
-    NOTION_PAGE_ID,
-    CHUNK_SIZE,
-    FLASK_DEBUG,
-    FLASK_HOST,
-    FLASK_PORT
-)
+from config import CHUNK_SIZE, FLASK_HOST, FLASK_PORT
 from file_utils import save_to_temp_dir, split_file
 from notion_client import (
     create_file_upload,
     send_part,
     complete_upload,
-    attach_file_to_page
+    attach_file_to_page,
+    attach_external_video,
 )
 
-app = Flask(__name__)
+app = FastAPI(title="Notion API - FastAPI")
 
-@app.route("/upload", methods=["POST"])
-def upload_video():
-    if "file" not in request.files:
-        return jsonify({"error": "Archivo no enviado"}), 400
+# Configure basic logging for progress reporting
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+logger = logging.getLogger(__name__)
 
-    file = request.files["file"]
+
+class VideoRequest(BaseModel):
+    video_url: HttpUrl
+    page_id: str
+
+
+@app.post("/upload")
+def upload_video(file: UploadFile = File(...), page_id: str = Form(...)):
+    """Sube un archivo a Notion y lo adjunta a la página `page_id` proporcionada."""
     if not file.filename:
-        return jsonify({"error": "Nombre de archivo vacío"}), 400
+        raise HTTPException(status_code=400, detail="Nombre de archivo vacío")
 
+    temp_dir = None
     try:
-        # 1. Guardar en directorio temporal del sistema
+        # 1. Guardar en directorio temporal del sistema (compatible con UploadFile)
         temp_dir, file_path = save_to_temp_dir(file)
 
         # 2. Split en memoria controlada
@@ -38,67 +43,52 @@ def upload_video():
         # 3. Crear upload multipart
         upload = create_file_upload(file.filename, len(parts))
         upload_id = upload["id"]
-        upload_url = upload["upload_url"]
+        upload_url = upload.get("upload_url")
 
-        # 4. Enviar partes
+        # 4. Enviar partes y registrar progreso por bytes
+        total_bytes = sum(len(data) for _, data in parts)
+        bytes_sent = 0
+
         for part_number, data in parts:
             send_part(upload_url, part_number, data)
+            bytes_sent += len(data)
+            percent = (bytes_sent / total_bytes) * 100 if total_bytes else 100
+            logger.info(f"Upload progress: {percent:.2f}% ({bytes_sent}/{total_bytes} bytes) - part {part_number}")
 
         # 5. Completar upload
         complete_upload(upload_id)
 
-        # 6. Adjuntar a página
-        attach_file_to_page(NOTION_PAGE_ID, upload_id)
+        # 6. Adjuntar a página (usando page_id pasado por el client)
+        attach_file_to_page(page_id, upload_id)
 
-        return jsonify({
-            "status": "ok",
-            "file_upload_id": upload_id
-        })
+        return JSONResponse({"status": "ok", "file_upload_id": upload_id})
 
+    except HTTPException:
+        raise
     except Exception as e:
-        return jsonify({
-            "status": "error",
-            "message": str(e)
-        }), 500
-
+        raise HTTPException(status_code=500, detail=str(e))
     finally:
-        # 7. Limpieza automática del directorio temporal
-        temp_dir.cleanup()
+        if temp_dir:
+            temp_dir.cleanup()
 
-@app.route("/video", methods=["POST"])
-def add_video_block():
-    data = request.get_json(silent=True)
 
-    if not data or "video_url" not in data:
-        return jsonify({
-            "error": "video_url es requerido"
-        }), 400
-
-    video_url = data["video_url"]
+@app.post("/video")
+def add_video_block(req: VideoRequest):
+    """Agrega un bloque de video externo a la página `page_id` proporcionada."""
+    video_url = str(req.video_url)
+    page_id = req.page_id
 
     if not video_url.startswith("https://"):
-        return jsonify({
-            "error": "La URL debe ser HTTPS"
-        }), 400
+        raise HTTPException(status_code=400, detail="La URL debe ser HTTPS")
 
     try:
-        attach_external_video(NOTION_PAGE_ID, video_url)
-
-        return jsonify({
-            "status": "ok",
-            "video_url": video_url
-        })
-
+        attach_external_video(page_id, video_url)
+        return JSONResponse({"status": "ok", "video_url": video_url})
     except Exception as e:
-        return jsonify({
-            "status": "error",
-            "message": str(e)
-        }), 500
+        raise HTTPException(status_code=500, detail=str(e))
 
 
 if __name__ == "__main__":
-    app.run(
-        debug=FLASK_DEBUG,
-        host=FLASK_HOST,
-        port=FLASK_PORT
-    )
+    import uvicorn
+
+    uvicorn.run(app, host=FLASK_HOST, port=FLASK_PORT)
